@@ -44,6 +44,18 @@ pub struct SynthesisResult {
     pub processed_text: String,
 }
 
+#[derive(Debug)]
+pub struct PcmStreamResult {
+    /// Output PCM16 sample rate in Hz (e.g. 44100 for Zonos 2, 24000 for Irodori-TTS)
+    pub sample_rate: u32,
+    /// Emotion/action tags detected during processing
+    pub detected_tags: Vec<String>,
+    /// Final text processed by the engine
+    pub processed_text: String,
+    /// Incremental stream of `s16le` mono PCM byte chunks
+    pub receiver: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewResult {
     /// Canonical engine identifier ("zonos", "zonos2", "irodori")
@@ -73,8 +85,30 @@ pub trait TtsEngine: Send + Sync {
         settings: &CompiledSettings,
     ) -> Result<PreviewResult, AppError>;
 
-    /// Synthesize speech from request
+    /// Synthesize speech from request (buffered WAV)
     async fn synthesize(&self, req: SynthesisRequest) -> Result<SynthesisResult, AppError>;
+
+    /// Synthesize speech as an incremental `s16le` PCM stream (`response_format: "pcm"`).
+    /// Engines without native token streaming automatically fall back to stripping their WAV output.
+    async fn synthesize_pcm_stream(
+        &self,
+        req: SynthesisRequest,
+    ) -> Result<PcmStreamResult, AppError> {
+        let res = self.synthesize(req).await?;
+        let (sample_rate, pcm_bytes) =
+            crate::audio::extract_wav_pcm16_and_rate(&res.audio_bytes)
+                .map_err(AppError::AudioConversionError)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        if !pcm_bytes.is_empty() {
+            let _ = tx.send(Ok(bytes::Bytes::from(pcm_bytes))).await;
+        }
+        Ok(PcmStreamResult {
+            sample_rate,
+            detected_tags: res.detected_tags,
+            processed_text: res.processed_text,
+            receiver: rx,
+        })
+    }
 
     /// Health check for the backend engine
     async fn health_check(&self) -> Result<(), AppError>;

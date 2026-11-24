@@ -53,9 +53,43 @@ pub fn float32_to_pcm16_wav(
         .map_err(|e| e.to_string())?;
 
     // 4. Convert float32 samples to int16 samples
-    for chunk in raw_float_pcm.chunks_exact(4) {
-        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let mut carry = Vec::new();
+    let pcm16 = float32_chunk_to_pcm16_le(raw_float_pcm, &mut carry);
+    out.extend_from_slice(&pcm16);
 
+    Ok(out)
+}
+
+/// Incrementally converts arbitrary-length chunks of raw IEEE Float32 little-endian PCM
+/// into signed 16-bit little-endian PCM (`s16le`), holding back 1..3 trailing bytes in `carry`
+/// whenever a network read splits across a 4-byte float32 boundary.
+pub fn float32_chunk_to_pcm16_le(raw_chunk: &[u8], carry: &mut Vec<u8>) -> Vec<u8> {
+    if raw_chunk.is_empty() {
+        return Vec::new();
+    }
+
+    let combined_owned;
+    let slice: &[u8] = if carry.is_empty() {
+        raw_chunk
+    } else {
+        carry.extend_from_slice(raw_chunk);
+        combined_owned = std::mem::take(carry);
+        &combined_owned
+    };
+
+    let complete_floats = slice.len() / 4;
+    let consumed_bytes = complete_floats * 4;
+    if consumed_bytes < slice.len() {
+        carry.extend_from_slice(&slice[consumed_bytes..]);
+    }
+
+    if complete_floats == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(complete_floats * 2);
+    for chunk in slice[..consumed_bytes].chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let sample: i16 = if f.is_nan() || f.is_infinite() {
             0
         } else if f >= 1.0 {
@@ -67,12 +101,21 @@ pub fn float32_to_pcm16_wav(
         } else {
             (f * 32768.0).round() as i16
         };
-
-        out.write_i16::<LittleEndian>(sample)
-            .map_err(|e| e.to_string())?;
+        out.extend_from_slice(&sample.to_le_bytes());
     }
+    out
+}
 
-    Ok(out)
+/// Extracts `(sample_rate, pcm16_le_bytes)` from a canonical or float32 RIFF WAVE binary.
+pub fn extract_wav_pcm16_and_rate(wav: &[u8]) -> Result<(u32, Vec<u8>), String> {
+    let parsed = parse_wav_chunks(wav)?;
+    let sample_rate = u32::from_le_bytes([
+        parsed.fmt_body[4],
+        parsed.fmt_body[5],
+        parsed.fmt_body[6],
+        parsed.fmt_body[7],
+    ]);
+    Ok((sample_rate, parsed.data_body))
 }
 
 #[derive(Debug, Clone)]

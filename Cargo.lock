@@ -912,6 +912,7 @@ dependencies = [
  "bytes",
  "clap",
  "dotenvy",
+ "futures-util",
  "http-body-util",
  "md5",
  "regex",

@@ -66,6 +66,51 @@ impl ZonosClient {
         self.uploaded_speakers.lock().await.remove(cache_key);
     }
 
+    /// Acquires an owned GPU concurrency lock guard that can be held inside a spawned streaming task.
+    pub async fn acquire_gpu_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock.clone().lock_owned().await
+    }
+
+    /// Opens a streaming HTTP response from Zonos 2 `/tts/generate` (`req.stream = true`).
+    /// Caller MUST already hold `acquire_gpu_lock()`.
+    pub async fn open_pcm_stream_unlocked(
+        &self,
+        base_url: &str,
+        req: &ZonosGenerateRequest,
+    ) -> Result<reqwest::Response, AppError> {
+        let base = base_url.trim_end_matches('/');
+        let url = format!("{base}/tts/generate");
+        debug!(
+            url = %url,
+            text = %req.text,
+            stream = req.stream,
+            speaker_id = ?req.speaker_embedding_id,
+            "Opening Zonos 2 PCM stream"
+        );
+
+        let response = self
+            .client
+            .post(&url)
+            .header("X-TTS-Session-ID", ZONOS2_SESSION_ID)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| AppError::ZonosError(format!("Failed to connect to Zonos 2: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let error_body = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "Unknown error".to_string());
+            return Err(AppError::ZonosError(format!(
+                "Zonos 2 returned error (HTTP {status}): {error_body}"
+            )));
+        }
+
+        Ok(response)
+    }
+
     /// Uploads and caches speaker reference audio on Zonos 2 (`POST /tts/speakers`) once per
     /// unique audio payload, returning the cached `speaker_embedding_id` (`spk_...`).
     /// Falls back transparently to inline `speaker_audio_base64` if `/tts/speakers` returns 404/405.

@@ -225,6 +225,11 @@ pub async fn handle_speech(
         }
     }
 
+    let want_pcm_stream = payload
+        .response_format
+        .as_deref()
+        .is_some_and(|fmt| fmt.trim().eq_ignore_ascii_case("pcm"));
+
     let req = SynthesisRequest {
         text: payload.input,
         voice: payload.voice,
@@ -234,6 +239,27 @@ pub async fn handle_speech(
         response_format: payload.response_format,
         language: payload.language,
     };
+
+    if want_pcm_stream {
+        let stream_result = engine.synthesize_pcm_stream(req).await?;
+        let tags_header = stream_result.detected_tags.join(", ");
+        let sr_header = stream_result.sample_rate.to_string();
+        let body_stream = futures_util::stream::unfold(stream_result.receiver, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "audio/pcm")
+            .header("x-audio-sample-rate", sr_header)
+            .header("x-audio-channels", "1")
+            .header("x-audio-format", "s16le")
+            .header("x-emotion-tags", tags_header)
+            .body(axum::body::Body::from_stream(body_stream))
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Failed to build PCM stream response: {e}")))?;
+
+        return Ok(response);
+    }
 
     let result = engine.synthesize(req).await?;
 

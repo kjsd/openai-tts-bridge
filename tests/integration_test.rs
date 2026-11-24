@@ -534,3 +534,72 @@ async fn test_dynamic_model_switching_between_irodori_and_zonos2() {
         .unwrap();
     assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_zonos2_pcm_streaming_response_format_and_odd_byte_carry() {
+    let mock_zonos = MockServer::start().await;
+
+    let mut mock_float_pcm = Vec::new();
+    mock_float_pcm.write_f32::<LittleEndian>(0.0).unwrap();
+    mock_float_pcm.write_f32::<LittleEndian>(0.5).unwrap();
+    mock_float_pcm.write_f32::<LittleEndian>(-1.0).unwrap();
+
+    // Verify odd-byte boundary alignment helper directly as well
+    let mut carry = Vec::new();
+    let part1 = openai_tts_bridge::audio::float32_chunk_to_pcm16_le(&mock_float_pcm[0..5], &mut carry);
+    assert_eq!(part1.len(), 2); // 1 complete float -> 2 bytes s16le, 1 byte held in carry
+    assert_eq!(carry.len(), 1);
+    let part2 = openai_tts_bridge::audio::float32_chunk_to_pcm16_le(&mock_float_pcm[5..12], &mut carry);
+    assert_eq!(part2.len(), 4); // remaining 2 floats -> 4 bytes s16le
+    assert!(carry.is_empty());
+
+    Mock::given(method("POST"))
+        .and(path("/tts/generate"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["stream"], json!(true), "PCM streaming mode must set stream=true on Zonos 2");
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "audio/pcm")
+                .set_body_bytes(mock_float_pcm.clone())
+        })
+        .expect(1)
+        .mount(&mock_zonos)
+        .await;
+
+    let config = create_test_config(mock_zonos.uri());
+    let state = Arc::new(AppState::new(config));
+    let app = create_router(state);
+
+    let req_body = json!({
+        "model": "zonos2",
+        "input": "[happy] ストリーミングテストだよ！",
+        "voice": "default",
+        "response_format": "pcm"
+    });
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/audio/speech")
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("content-type").unwrap(), "audio/pcm");
+    assert_eq!(response.headers().get("x-audio-sample-rate").unwrap(), "44100");
+    assert_eq!(response.headers().get("x-audio-format").unwrap(), "s16le");
+
+    let pcm_bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(pcm_bytes.len(), 6); // 3 samples * 2 bytes (no 44-byte WAV header!)
+    let s0 = i16::from_le_bytes([pcm_bytes[0], pcm_bytes[1]]);
+    let s1 = i16::from_le_bytes([pcm_bytes[2], pcm_bytes[3]]);
+    let s2 = i16::from_le_bytes([pcm_bytes[4], pcm_bytes[5]]);
+    assert_eq!(s0, 0);
+    assert!((s1 - 16384).abs() <= 1);
+    assert_eq!(s2, -32768);
+}
